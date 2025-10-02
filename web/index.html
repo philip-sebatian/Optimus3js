@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>cuOpt PDP Route Viewer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="overlay">
+    <h1>cuOpt PDP Route Viewer</h1>
+    <p>
+      Drop a scenario export (generated with <code>cuopt.py --export</code>) into this folder
+      and load the page via a web server. Use the controls panel (top-right) to play/pause and
+      adjust speed. Drag to orbit, scroll to zoom.
+    </p>
+    <p>
+      If your environment blocks CDN access, download
+      <code>three.min.js</code>, <code>OrbitControls.js</code>, and <code>lil-gui.umd.min.js</code>
+      from their respective projects, place them next to this file, and update the script tags.
+    </p>
+  </div>
+  <div id="container"></div>
+
+  <!-- Try local copies first; fall back to CDN if unavailable -->
+  <script src="three.min.js"></script>
+  <script>
+    if (typeof window.THREE === 'undefined') {
+      document.write('<script src="https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.min.js"><\/script>');
+    }
+  </script>
+
+  <script src="OrbitControls.js"></script>
+  <script>
+    if (!window.THREE || typeof window.THREE.OrbitControls === 'undefined') {
+      document.write('<script src="https://cdn.jsdelivr.net/npm/three@0.165.0/examples/js/controls/OrbitControls.js"><\/script>');
+    }
+  </script>
+
+  <script src="lil-gui.umd.min.js"></script>
+  <script>
+    if (!window.lil || !window.lil.GUI) {
+      document.write('<script src="https://cdn.jsdelivr.net/npm/lil-gui@0.19.1/dist/lil-gui.umd.min.js"><\/script>');
+    }
+  </script>
+  <script src="app.js"></script>
+</body>
+</html>
