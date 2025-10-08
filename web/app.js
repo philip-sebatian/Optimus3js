@@ -74,6 +74,27 @@ function initViewer(data) {
     }
   }
 
+  const taskInfoRaw = data.task_info || {};
+  const taskInfoByIndex = new Map();
+  Object.keys(taskInfoRaw).forEach(function (key) {
+    const numeric = Number(key);
+    if (!Number.isFinite(numeric)) return;
+    const info = taskInfoRaw[key] || {};
+    taskInfoByIndex.set(numeric, info);
+  });
+  const payloadTaskIds = (((data.payload || {}).task_data || {}).task_ids) || [];
+  const taskInfoById = new Map();
+  payloadTaskIds.forEach(function (taskId, idx) {
+    const info = taskInfoByIndex.get(idx);
+    if (info) {
+      const entry = Object.assign({ index: idx }, info);
+      taskInfoById.set(String(taskId), entry);
+    }
+  });
+
+  const depotVisuals = new Map();
+  const metadataDepotEvents = Array.isArray(data.depot_stock_events) ? data.depot_stock_events : [];
+
   const nodeEntries = Object.entries(data.nodes || {}).map(function ([id, value]) {
     const node = value || {};
     const x = typeof node.x === 'number' ? node.x : node[0];
@@ -144,6 +165,7 @@ function initViewer(data) {
       const depotLabel = createLabel('Depot ' + node.id, '#fff');
       depotLabel.position.copy(position).add(new THREE.Vector3(0, 6, 0));
       scene.add(depotLabel);
+      depotVisuals.set(node.id, { label: depotLabel, mesh: mesh });
     } else {
       const demand = storeDemandMap.has(node.id) ? storeDemandMap.get(node.id) : null;
       const labelText = demand != null ? 'Store ' + node.id + '\n(d=' + demand + ')' : 'Store ' + node.id;
@@ -162,6 +184,8 @@ function initViewer(data) {
 
   const demandLookup = buildDemandLookup(data);
   const capacityLookup = buildCapacityLookup(data);
+
+  const depotStates = buildDepotStates(data, depotSet, storeIndexList, storeDemandMap, depotVisuals);
 
   routes.forEach(function (route, index) {
     const nodePath = (route.node_path || []).map(Number);
@@ -227,6 +251,7 @@ function initViewer(data) {
     const vehicleId = route.vehicle_id || 'Vehicle ' + (index + 1);
     const capacity = capacityLookup.get(vehicleId) || 0;
     const stockEvents = computeStockEvents(route, arrivals, demandLookup);
+    recordDepotEventsForRoute(depotStates, route, arrivals, demandLookup, taskInfoById, depotSet);
     const initialStock = stockEvents.length ? stockEvents[0].stock : 0;
 
     const label = createLabel(formatVehicleLabel(initialStock, capacity), '#fff');
@@ -249,6 +274,15 @@ function initViewer(data) {
     vehicleMap.set(vehicleId, vehicleEntry);
   });
 
+  applyDepotFallbackEvents(depotStates, metadataDepotEvents);
+
+  finalizeDepotStates(depotStates);
+
+  const depotTimelineExtent = computeDepotTimelineExtent(depotStates);
+  if (depotTimelineExtent > totalTime) {
+    totalTime = depotTimelineExtent;
+  }
+
   totalTime = totalTime || 1;
 
   const state = {
@@ -261,6 +295,10 @@ function initViewer(data) {
     followSmoothing: 0.18,
     followOffset: new THREE.Vector3(0, 45, 70),
   };
+
+  depotStates.forEach(function (depotState) {
+    updateDepotStockDisplay(depotState, state.time);
+  });
 
   const normalizeFollowOffset = () => {
     if (!state.followOffset) {
@@ -398,6 +436,10 @@ function initViewer(data) {
 
     vehicles.forEach(function (vehicle) {
       updateVehicle(vehicle, state.time);
+    });
+
+    depotStates.forEach(function (depotState) {
+      updateDepotStockDisplay(depotState, state.time);
     });
 
     updateFollowCamera();
@@ -597,6 +639,288 @@ function updateVehicleStockDisplay(vehicle, time) {
     vehicle.lastStockValue = stock;
     setLabelText(vehicle.label, formatVehicleLabel(stock, vehicle.capacity));
   }
+}
+
+
+function buildDepotStates(data, depotSet, storeIndexList, storeDemandMap, depotVisuals) {
+  const states = new Map();
+  const rawStock = (data && data.depot_stock) || {};
+  const assignments = (data && data.assignments) || {};
+  const fallbackTotals = new Map();
+
+  storeIndexList.forEach(function (storeNode) {
+    const demand = storeDemandMap.has(storeNode) ? storeDemandMap.get(storeNode) : 0;
+    const assignedDepot = getAssignmentValue(assignments, storeNode);
+    const depotId = Number(assignedDepot);
+    if (Number.isFinite(depotId)) {
+      fallbackTotals.set(depotId, (fallbackTotals.get(depotId) || 0) + (Number(demand) || 0));
+    }
+  });
+
+  function ensureState(id) {
+    const depotId = Number(id);
+    if (!Number.isFinite(depotId)) return;
+    let state = states.get(depotId);
+    if (state) {
+      if (!state.label && depotVisuals.has(depotId)) {
+        state.label = depotVisuals.get(depotId).label;
+      }
+      return;
+    }
+    const initial = coerceDepotNumber(getAssignmentValue(rawStock, depotId), fallbackTotals.get(depotId));
+    const visual = depotVisuals.get(depotId) || {};
+    state = {
+      id: depotId,
+      initial: initial,
+      events: [],
+      lastIndex: 0,
+      currentStock: initial,
+      label: visual.label || null,
+    };
+    states.set(depotId, state);
+  }
+
+  depotSet.forEach(ensureState);
+  depotVisuals.forEach(function (_, depotId) {
+    ensureState(depotId);
+  });
+
+  return states;
+}
+
+function getAssignmentValue(source, key) {
+  if (!source) return undefined;
+  const variants = [key, Number(key), String(key)];
+  for (let i = 0; i < variants.length; i += 1) {
+    const candidate = variants[i];
+    if (candidate == null) continue;
+    if (Object.prototype.hasOwnProperty.call(source, candidate)) {
+      return source[candidate];
+    }
+  }
+  return undefined;
+}
+
+function coerceDepotNumber(value, fallback) {
+  const primary = Number(value);
+  if (Number.isFinite(primary)) {
+    return Math.max(0, primary);
+  }
+  const secondary = Number(fallback);
+  if (Number.isFinite(secondary)) {
+    return Math.max(0, secondary);
+  }
+  return 0;
+}
+
+function recordDepotEventsForRoute(depotStates, route, arrivals, demandLookup, taskInfoById, depotSet) {
+  if (!route) return;
+  const taskIds = Array.isArray(route.task_ids) ? route.task_ids : [];
+  const arrivalTimes = Array.isArray(arrivals) ? arrivals : [];
+  const vehicleId = route.vehicle_id || route.vehicleID || route.id || '';
+
+  for (let i = 0; i < taskIds.length; i += 1) {
+    const taskId = taskIds[i];
+    if (taskId == null) {
+      continue;
+    }
+    const taskInfo = taskInfoById.get(String(taskId));
+    if (!taskInfo) {
+      continue;
+    }
+    const taskType = (taskInfo.type || '').toString().toLowerCase();
+    if (taskType !== 'pickup') {
+      continue;
+    }
+    const depotId = Number(taskInfo.depot_node);
+    if (!Number.isFinite(depotId) || !depotSet.has(depotId)) {
+      continue;
+    }
+    const quantity = Math.abs(Number(taskInfo.demand));
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      continue;
+    }
+    let time = arrivalTimes.length ? arrivalTimes[Math.min(i, arrivalTimes.length - 1)] : i;
+    if (!Number.isFinite(time)) {
+      time = i;
+    }
+    const storeNode = taskInfo.store_node != null ? Number(taskInfo.store_node) : null;
+    const storeIndex = taskInfo.store_index != null ? Number(taskInfo.store_index) : null;
+
+    appendDepotEvent(depotStates, depotId, {
+      time: time,
+      change: -quantity,
+      quantity: quantity,
+      vehicleId: vehicleId,
+      taskId: taskId,
+      storeNode: storeNode,
+      storeIndex: storeIndex,
+    });
+  }
+}
+
+function appendDepotEvent(depotStates, depotId, details) {
+  const numericId = Number(depotId);
+  if (!Number.isFinite(numericId)) {
+    return;
+  }
+  let state = depotStates.get(numericId);
+  if (!state) {
+    state = {
+      id: numericId,
+      initial: 0,
+      events: [],
+      lastIndex: 0,
+      currentStock: 0,
+      label: null,
+    };
+    depotStates.set(numericId, state);
+  }
+  const events = state.events;
+  const previousStock = events.length ? events[events.length - 1].stock : state.initial;
+  const change = Number(details && details.change);
+  const stock = Math.max(0, previousStock + (Number.isFinite(change) ? change : 0));
+  const entry = {
+    time: Number.isFinite(details && details.time) ? Number(details.time) : 0,
+    stock: stock,
+    change: Number.isFinite(change) ? change : 0,
+    quantity: Number.isFinite(details && details.quantity) ? details.quantity : 0,
+    vehicleId: details ? details.vehicleId || null : null,
+    taskId: details ? details.taskId || null : null,
+    storeNode: details && details.storeNode != null ? details.storeNode : null,
+    storeIndex: details && details.storeIndex != null ? details.storeIndex : null,
+  };
+  events.push(entry);
+  state.currentStock = stock;
+}
+
+function applyDepotFallbackEvents(depotStates, metadataEvents) {
+  if (!Array.isArray(metadataEvents) || !metadataEvents.length) return;
+  const usageOrder = new Map();
+  const allowFallback = new Map();
+
+  metadataEvents.forEach(function (event) {
+    if (!event) return;
+    const depotId = Number(event.depot_node);
+    if (!Number.isFinite(depotId)) return;
+    const state = depotStates.get(depotId);
+    if (!state) return;
+
+    let canUse = allowFallback.get(depotId);
+    if (canUse === undefined) {
+      const hasEvents = Array.isArray(state.events) && state.events.length > 0;
+      canUse = !hasEvents;
+      allowFallback.set(depotId, canUse);
+    }
+    if (!canUse) return;
+
+    const demand = Math.abs(Number(event.demand));
+    const remaining = Number(event.remaining_stock);
+    if (!Number.isFinite(demand) || demand <= 0) return;
+    const index = usageOrder.get(depotId) || 0;
+    usageOrder.set(depotId, index + 1);
+    const stock = Number.isFinite(remaining) ? Math.max(0, remaining) : Math.max(0, (state.events.length ? state.events[state.events.length - 1].stock : state.initial) - demand);
+    if (!Array.isArray(state.events)) {
+      state.events = [];
+    }
+    const entry = {
+      time: index + 1,
+      stock: stock,
+      change: -demand,
+      quantity: demand,
+      vehicleId: event.vehicle_id || null,
+      taskId: event.task_id || null,
+      storeNode: event.store_node != null ? Number(event.store_node) : null,
+      storeIndex: event.store_index != null ? Number(event.store_index) : null,
+    };
+    state.events.push(entry);
+    state.currentStock = stock;
+  });
+}
+
+function computeDepotTimelineExtent(depotStates) {
+  let maxTime = 0;
+  depotStates.forEach(function (state) {
+    if (!state || !Array.isArray(state.events)) return;
+    state.events.forEach(function (event) {
+      if (!event) return;
+      const value = Number(event.time);
+      if (Number.isFinite(value) && value > maxTime) {
+        maxTime = value;
+      }
+    });
+  });
+  return maxTime;
+}
+
+function finalizeDepotStates(depotStates) {
+  depotStates.forEach(function (state) {
+    if (!state) return;
+    if (Array.isArray(state.events) && state.events.length > 1) {
+      state.events.sort(function (a, b) {
+        if (a.time === b.time) {
+          return (a.change || 0) - (b.change || 0);
+        }
+        return (a.time || 0) - (b.time || 0);
+      });
+    }
+    state.lastIndex = 0;
+    state.currentStock = state.initial;
+    if (state.label) {
+      setLabelText(state.label, formatDepotLabel(state.id, state.initial, state.initial));
+    }
+  });
+}
+
+function updateDepotStockDisplay(depotState, time) {
+  if (!depotState) return;
+  const events = depotState.events || [];
+  let stock = depotState.initial;
+  let index = 0;
+
+  if (events.length) {
+    if (time < events[0].time) {
+      stock = depotState.initial;
+      index = 0;
+    } else {
+      index = depotState.lastIndex || 0;
+      index = Math.min(Math.max(index, 0), events.length - 1);
+      while (index + 1 < events.length && time >= events[index + 1].time) {
+        index += 1;
+      }
+      while (index > 0 && time < events[index].time) {
+        index -= 1;
+      }
+      stock = events[index].stock;
+    }
+  }
+
+  if (stock !== depotState.currentStock || index !== (depotState.lastIndex || 0)) {
+    depotState.currentStock = stock;
+    depotState.lastIndex = index;
+    if (depotState.label) {
+      setLabelText(depotState.label, formatDepotLabel(depotState.id, stock, depotState.initial));
+    }
+  }
+}
+
+function formatDepotLabel(depotId, stock, initial) {
+  const header = 'Depot ' + depotId;
+  const current = Math.max(0, Math.round(stock || 0));
+  const baseline = Math.max(0, Math.round(initial || 0));
+  if (baseline > 0) {
+    return header + '\nstock ' + current + '/' + baseline;
+  }
+  return header + '\nstock ' + current;
+}
+
+
+function parseStoreIndexFromTaskId(taskId) {
+  if (taskId == null) return null;
+  const match = String(taskId).match(/(\d+)/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
 }
 
 function formatVehicleLabel(stock, capacity) {

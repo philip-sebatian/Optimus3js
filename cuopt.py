@@ -33,6 +33,8 @@ DEFAULT_HEADERS: Mapping[str, str] = {
 DEFAULT_TIMEOUT = 30  # seconds
 
 CONSOLE_DEPOT_SET: Set[int] = set()
+CONSOLE_TASK_LABELS: Dict[int, str] = {}
+CONSOLE_TASK_INFO: Dict[int, Dict[str, Any]] = {}
 
 
 
@@ -86,15 +88,45 @@ def assign_stores_to_depots(
     distance_matrix: List[List[float]],
     depot_indices: Sequence[int],
     store_indices: Sequence[int],
-) -> Dict[int, int]:
+    store_demands: Sequence[int],
+    depot_capacities: Mapping[int, int],
+) -> Tuple[Dict[int, int], List[Dict[str, int]], Dict[int, int]]:
+    """Assign each store to the nearest depot that still has enough stock."""
     assignments: Dict[int, int] = {}
-    for store in store_indices:
-        best_depot = min(
-            depot_indices,
-            key=lambda depot: distance_matrix[depot][store],
-        )
-        assignments[store] = best_depot
-    return assignments
+    remaining_capacity: Dict[int, int] = {
+        int(depot): int(depot_capacities.get(depot, 0)) for depot in depot_indices
+    }
+    store_indices_list = list(store_indices)
+    store_info: List[Tuple[int, int, int]] = [
+        (store_node, int(store_demands[idx]), idx) for idx, store_node in enumerate(store_indices_list)
+    ]
+    store_info.sort(key=lambda entry: (-entry[1], entry[0]))
+
+    stock_events: List[Dict[str, int]] = []
+    for store_node, demand, store_idx in store_info:
+        candidate_depots = sorted(depot_indices, key=lambda depot: distance_matrix[depot][store_node])
+        assigned_depot: int | None = None
+        for depot in candidate_depots:
+            if remaining_capacity.get(depot, 0) >= demand:
+                remaining_capacity[depot] = remaining_capacity.get(depot, 0) - demand
+                assignments[store_node] = depot
+                stock_events.append(
+                    {
+                        "store_node": int(store_node),
+                        "store_index": int(store_idx),
+                        "depot_node": int(depot),
+                        "demand": int(demand),
+                        "remaining_stock": int(remaining_capacity[depot]),
+                    }
+                )
+                assigned_depot = depot
+                break
+        if assigned_depot is None:
+            raise RuntimeError(
+                f"No depot capacity available for store {store_node} with demand {demand}."
+            )
+    return assignments, stock_events, dict(remaining_capacity)
+
 
 
 def build_random_payload(
@@ -109,9 +141,7 @@ def build_random_payload(
 
     rng = random.Random(seed)
 
-    depot_coords: List[Tuple[float, float]] = []
-    for _ in range(num_depots):
-        depot_coords.append((0.0, 0.0))
+    depot_coords: List[Tuple[float, float]] = generate_coordinates(rng, num_depots, coordinate_scale)
 
     store_coords = generate_coordinates(rng, num_stores, coordinate_scale)
 
@@ -134,13 +164,53 @@ def build_random_payload(
 
     depot_indices = list(range(num_depots))
     store_indices = list(range(num_depots, num_depots + num_stores))
-    assignments = assign_stores_to_depots(distance_matrix, depot_indices, store_indices)
+
+    total_store_demand = sum(store_demands)
+    max_store_demand = max(store_demands) if store_demands else 0
+    base_min_capacity = max(max_store_demand, 1)
+
+    depot_capacity_map: Dict[int, int] = {depot: base_min_capacity for depot in depot_indices}
+
+    slack = max(num_depots, int(total_store_demand * 0.1))
+    target_total_capacity = (
+        max(total_store_demand + slack, base_min_capacity * len(depot_indices))
+        if depot_indices
+        else 0
+    )
+    remaining_capacity_to_distribute = target_total_capacity - sum(depot_capacity_map.values())
+    if remaining_capacity_to_distribute > 0 and depot_indices:
+        weights = [rng.random() for _ in depot_indices]
+        weight_sum = sum(weights)
+        pending = remaining_capacity_to_distribute
+        for idx, depot in enumerate(depot_indices):
+            if idx == len(depot_indices) - 1:
+                add = pending
+            elif weight_sum > 0:
+                add = int(round(remaining_capacity_to_distribute * weights[idx] / weight_sum))
+                add = max(min(add, pending), 0)
+            else:
+                slots_left = len(depot_indices) - idx
+                add = pending // max(slots_left, 1)
+            depot_capacity_map[depot] += add
+            pending -= add
+            pending = max(pending, 0)
+        if pending > 0 and depot_indices:
+            depot_capacity_map[depot_indices[-1]] += pending
+
+    assignments, stock_events, remaining_stock = assign_stores_to_depots(
+        distance_matrix,
+        depot_indices,
+        store_indices,
+        store_demands,
+        depot_capacity_map,
+    )
 
     task_locations: List[int] = []
     task_ids: List[str] = []
     demands: List[int] = []
     pickup_delivery_pairs: List[List[int]] = []
     service_times: List[int] = []
+    task_info_lookup: Dict[int, Dict[str, Any]] = {}
 
     total_demand_per_depot = {depot: 0 for depot in depot_indices}
     max_demand_per_depot = {depot: 0 for depot in depot_indices}
@@ -154,12 +224,26 @@ def build_random_payload(
         task_ids.append(f"Pickup-{store_offset}")
         demands.append(demand_value)
         service_times.append(0)
+        task_info_lookup[pickup_index] = {
+            "type": "pickup",
+            "store_index": store_offset,
+            "store_node": int(store_node),
+            "depot_node": int(depot_node),
+            "demand": int(demand_value),
+        }
 
         drop_index = len(task_locations)
         task_locations.append(store_node)
         task_ids.append(f"Drop-{store_offset}")
         demands.append(-demand_value)
         service_times.append(0)
+        task_info_lookup[drop_index] = {
+            "type": "drop",
+            "store_index": store_offset,
+            "store_node": int(store_node),
+            "depot_node": int(depot_node),
+            "demand": int(demand_value),
+        }
 
         pickup_delivery_pairs.append([pickup_index, drop_index])
         total_demand_per_depot[depot_node] += demand_value
@@ -229,6 +313,10 @@ def build_random_payload(
         "distance_matrix": distance_matrix,
         "depot_indices": depot_indices,
         "store_indices": store_indices,
+        "depot_stock": depot_capacity_map,
+        "depot_stock_events": stock_events,
+        "depot_stock_remaining": remaining_stock,
+        "task_info": task_info_lookup,
     }
 
     return payload, metadata
@@ -306,6 +394,50 @@ def _decode_body(response: requests.Response) -> Any:
     return None
 
 
+def _capture_response(response: requests.Response, run_log: Dict[str, Any]) -> Any:
+    try:
+        data = response.json()
+    except ValueError:
+        try:
+            text_body = response.text
+        except Exception:
+            text_body = None
+        data = {"raw_text": text_body}
+    run_log["solution"] = data
+    try:
+        run_log["response_headers"] = dict(response.headers)
+    except Exception:
+        pass
+    try:
+        elapsed = response.elapsed.total_seconds()  # type: ignore[attr-defined]
+    except Exception:
+        elapsed = None
+    if elapsed is not None:
+        run_log["response_elapsed"] = elapsed
+    return data
+
+
+
+def _write_run_log(run_log: Dict[str, Any]) -> None:
+    payload_path_str = run_log.get("payload_path")
+    if payload_path_str:
+        try:
+            base_path = Path(str(payload_path_str))
+        except Exception:
+            base_path = Path.cwd() / f"cuopt_run_{int(time.time())}"
+        log_path = base_path.with_name(base_path.stem + "_runlog.json")
+    else:
+        log_path = (Path.cwd() / f"cuopt_runlog_{int(time.time())}.json").resolve()
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        run_log["run_log_path"] = str(log_path.resolve())
+        with log_path.open("w", encoding="utf-8") as fh:
+            json.dump(run_log, fh, indent=2)
+    except Exception as exc:
+        print(f"Failed to write run log: {exc}")
+
+
+
 def print_response(response: requests.Response) -> Any:
     print(f"HTTP {response.status_code}")
 
@@ -378,22 +510,24 @@ def _coerce_stop_sequence(value: Any) -> List[int]:
 
 
 def _format_stop_sequence(stops: Sequence[int]) -> List[str]:
-    formatted: List[str] = []
-    previous_label: str | None = None
-    for node in stops:
-        label = _format_stop_label(node)
-        if label is None:
-            label = f"Stop {node}"
-        if label == previous_label:
-            continue
-        formatted.append(label)
-        previous_label = label
-    if not formatted:
-        return ["(empty route)"]
-    return formatted
+    if not stops:
+        return []
+    if len(stops) == 1:
+        label = _format_stop_label(stops[0]) or f"Stop {stops[0]}"
+        return [label]
+    transitions: List[str] = []
+    for idx in range(1, len(stops)):
+        prev_node = stops[idx - 1]
+        next_node = stops[idx]
+        prev_label = _format_stop_label(prev_node) or f"Stop {prev_node}"
+        next_label = _format_stop_label(next_node) or f"Stop {next_node}"
+        transitions.append(f"{prev_label} -> {next_label}")
+    return transitions
 
 
 def _format_stop_label(node_index: int) -> str | None:
+    if node_index in CONSOLE_TASK_LABELS:
+        return CONSOLE_TASK_LABELS[node_index]
     if node_index in CONSOLE_DEPOT_SET:
         return f"Depot {node_index}"
     return f"Store {node_index}"
@@ -451,6 +585,9 @@ def export_scenario(
         "assignments": metadata.get("assignments"),
         "depot_indices": metadata.get("depot_indices"),
         "store_indices": metadata.get("store_indices"),
+        "depot_stock": metadata.get("depot_stock"),
+        "depot_stock_events": metadata.get("depot_stock_events"),
+        "depot_stock_remaining": metadata.get("depot_stock_remaining"),
         "payload": payload,
         "routes": routes_export,
         "solver": {
@@ -460,6 +597,7 @@ def export_scenario(
             "warnings": solution.get("warnings", []),
         },
         "task_demands": task_demands,
+        "task_info": metadata.get("task_info"),
     }
 
     path = path.expanduser().resolve()
@@ -532,7 +670,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     payload.setdefault("solver_config", {})["time_limit"] = args.time_limit
 
-    global CONSOLE_DEPOT_SET
+    global CONSOLE_DEPOT_SET, CONSOLE_TASK_LABELS, CONSOLE_TASK_INFO
     depot_nodes: Set[int] = set()
     for loc in payload.get("fleet_data", {}).get("vehicle_locations", []):
         if isinstance(loc, Sequence) and loc:
@@ -542,29 +680,132 @@ def main(argv: Sequence[str] | None = None) -> int:
                 continue
     CONSOLE_DEPOT_SET = depot_nodes
 
+    task_info_meta = metadata.get("task_info")
+    task_labels: Dict[int, str] = {}
+    task_info_dict: Dict[int, Dict[str, Any]] = {}
+    if isinstance(task_info_meta, Mapping):
+        for key, info in task_info_meta.items():
+            try:
+                task_index = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(info, Mapping):
+                continue
+            info_copy: Dict[str, Any] = dict(info)
+            task_info_dict[task_index] = info_copy
+            task_type = str(info_copy.get("type", "")).lower()
+            depot_node = info_copy.get("depot_node")
+            store_node = info_copy.get("store_node")
+            store_index = info_copy.get("store_index")
+            demand_value = info_copy.get("demand")
+            store_label = None
+            if store_index is not None:
+                try:
+                    store_label = f"store {int(store_index) + 1}"
+                except Exception:
+                    store_label = f"store {store_index}"
+            if not store_label:
+                store_label = f"node {store_node}"
+            if task_type == "pickup":
+                label = f"Depot {depot_node} pickup {store_label} (demand {demand_value})"
+            elif task_type == "drop":
+                label = f"Store {store_node} delivery {store_label} (demand {demand_value})"
+            else:
+                label = None
+            if label:
+                task_labels[task_index] = label
+    CONSOLE_TASK_INFO = task_info_dict
+    CONSOLE_TASK_LABELS = task_labels
+
     print(f"POST {args.base_url.rstrip('/')}{args.endpoint}")
-    print("Payload:")
-    print(json.dumps(payload, indent=2))
+    payload_path = Path(f"cuopt_payload_{int(time.time())}.json").resolve()
+
+    run_log: Dict[str, Any] = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "payload_path": str(payload_path),
+        "summary": {},
+        "status_log": [],
+    }
+
+    try:
+        payload_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except Exception as exc:
+        run_log["payload_write_error"] = str(exc)
+
+    print("Scenario generated; details will be written to the run log.")
 
     print("\nScenario summary:")
     total_vehicles = len(payload["fleet_data"]["vehicle_ids"])
     print(f"  Depots: {num_depots}, Stores: {num_stores}, Seed: {args.seed}, Vehicles: {total_vehicles}")
+    depot_stock = metadata.get("depot_stock", {})
+    if depot_stock:
+        print("  Depot starting stock:")
+        for depot_node in sorted(depot_stock):
+            print(f"    Depot node {depot_node}: {depot_stock[depot_node]} units")
     print("  Store demand assignments (store_node -> depot_node, demand):")
+    summary_assignments: List[Dict[str, Any]] = []
     store_nodes = sorted(metadata["assignments"].keys())
     for node in store_nodes:
         store_index = node - num_depots
         depot = metadata["assignments"][node]
         demand = metadata["store_demands"][store_index]
         print(f"    Store node {node} (demand {demand}) <= Depot node {depot}")
+        summary_assignments.append({"store_node": int(node), "store_index": int(store_index), "depot_node": int(depot), "demand": int(demand)})
+    stock_events = metadata.get("depot_stock_events") or []
+    if stock_events:
+        print("  Stock depletion timeline:")
+        for event in stock_events:
+            depot_node = event.get("depot_node")
+            store_node = event.get("store_node")
+            store_index = event.get("store_index")
+            demand = event.get("demand")
+            remaining = event.get("remaining_stock")
+            store_suffix = f" (store {store_index})" if store_index is not None else ""
+            print(
+                f"    Depot node {depot_node} -> Store node {store_node}{store_suffix} picks {demand}; remaining stock {remaining}"
+            )
+    run_log["summary"] = {
+        "store_count": num_stores,
+        "depot_count": num_depots,
+        "depots": num_depots,
+        "stores": num_stores,
+        "seed": args.seed,
+        "vehicles": total_vehicles,
+        "depot_stock": depot_stock,
+        "depot_stock_remaining": metadata.get("depot_stock_remaining"),
+        "assignments": summary_assignments,
+        "stock_events": stock_events,
+    }
+
 
     try:
         response = client.post(args.endpoint, payload)
     except requests.RequestException as exc:
         print(f"Request failed: {exc}")
+        run_log["status"] = "request_failed"
+        run_log["request_error"] = str(exc)
+        _write_run_log(run_log)
         return 1
 
-    response_data = print_response(response)
+    try:
+        response_data = response.json()
+    except ValueError:
+        try:
+            response_data = {"raw_text": response.text}
+        except Exception:
+            response_data = {"raw_text": None}
+
+    run_log["request_response"] = response_data
+    status_entry_request = {
+        "stage": "request",
+        "http_status": int(response.status_code),
+        "ok": bool(response.ok),
+    }
+    run_log["status_log"].append(status_entry_request)
+
     if not response.ok:
+        run_log["status"] = "request_failed"
+        _write_run_log(run_log)
         return 1
 
     request_id = None
@@ -573,8 +814,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not request_id:
         print("No request ID found in response; skipping solution fetch.")
+        run_log["status"] = "no_request_id"
+        _write_run_log(run_log)
         return 0
 
+    run_log["request_id"] = request_id
+
+    print("Scenario generated; waiting for solution...")
     solution_response = wait_for_solution(
         client,
         request_id,
@@ -582,13 +828,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         timeout=args.poll_timeout,
     )
 
+
     if not solution_response:
+        run_log["status"] = "timeout"
+        _write_run_log(run_log)
         return 1
 
-    print("\nSolution:")
-    solution_data = print_response(solution_response)
+    status_entry = {
+        "stage": "solution",
+        "http_status": int(solution_response.status_code),
+        "ok": bool(solution_response.ok),
+    }
+    run_log["status_log"].append(status_entry)
+
+    solution_data = _capture_response(solution_response, run_log)
+    if solution_response.ok:
+        run_log["status"] = "completed"
+    else:
+        run_log["status"] = "error"
+
     if args.export and isinstance(solution_data, Mapping):
-        export_scenario(Path(args.export), payload, metadata, solution_data)
+        export_path = Path(args.export)
+        export_scenario(export_path, payload, metadata, solution_data)
+        print(f"Export complete: {export_path.resolve()}")
+        run_log["export_path"] = str(export_path.resolve())
+
+    _write_run_log(run_log)
     return 0 if solution_response.ok else 1
 
 
