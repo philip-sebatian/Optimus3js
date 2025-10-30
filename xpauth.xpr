@@ -1,0 +1,10 @@
+license expiry="02-dec-2025" features="Hyper OptLib OptConsole OptJava \
+	Barrier Network Quadratic IVE Integer Threads=1024 \
+	ParaMIP=1024 ParaBar=1024 MosConsole MosRTLib MosMCLib \
+	MosRTJava MosMCJava mmxprs mmxad mmodbc mmoci BCL BCLJava" \
+	fico_xpress_release="9.7" hostid="any" platform="win32 \
+	win_x86_64 linux_x86_64 linux_aarch64" release="2025" \
+	static="uncounted" terminal-services sig="a5e6 cb11 a910 d9e1 \
+	4760 b7e8 9ab3 1e7e b001 572d d832 9688 ed93 2b63 177d b5b2 \
+	99b6 546f 0290 420b a5d7 7635 5268 432a d1bc 7361 38c4 769b \
+	b591 4877 cdfb 01a9"
